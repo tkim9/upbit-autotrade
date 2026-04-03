@@ -1,8 +1,19 @@
+import os
+import sys
 import pyupbit
 from datetime import datetime, timedelta
 from typing import Dict, Any
-from openai import OpenAI
 from pydantic import BaseModel
+
+# ---------------------------------------------------------------------------
+# NOTE: generate_reflection() now delegates to the LCEL chain in
+# src/reflection_chain.py (ChatPromptTemplate | ChatOpenAI.with_structured_output).
+# The helper functions get_future_price_data() and analyze_trade_result()
+# have no LLM calls and are left unchanged.
+# ---------------------------------------------------------------------------
+_SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
 
 def get_future_price_data(coin_name: str, timestamp: str, hours: int = 24) -> Dict[str, Any]:
@@ -183,11 +194,6 @@ def analyze_trade_result(trade_record: Dict[str, Any], future_price_data: Dict[s
     }
 
 
-class ReflectionOutput(BaseModel):
-    """Structured output for reflection generation"""
-    reflection: str
-
-
 def generate_reflection(
     trade_record: Dict[str, Any],
     future_price_data: Dict[str, Any],
@@ -197,6 +203,11 @@ def generate_reflection(
 ) -> str:
     """
     Generate AI-powered reflection on a trade decision.
+
+    Delegates to the LCEL chain in src/reflection_chain.py which uses:
+        ChatPromptTemplate | ChatOpenAI.with_structured_output(ReflectionOutput)
+
+    This replaces the previous direct client.chat.completions.parse() call.
 
     Args:
         trade_record: Dictionary containing the original trade decision
@@ -208,69 +219,11 @@ def generate_reflection(
     Returns:
         Reflection text analyzing what went right or wrong
     """
-    client = OpenAI()
-
-    # Prepare the context
-    decision = trade_record['decision']
-    reason = trade_record['reason']
-    confidence_score = trade_record.get('confidence_score', 0)
-    coin_name = trade_record['coin_name']
-    trade_price = trade_record['coin_krw_price']
-    timestamp = trade_record['timestamp']
-
-    # Format future price data for readability
-    ohlcv_summary = ""
-    if future_price_data.get('ohlcv_data'):
-        ohlcv_list = future_price_data['ohlcv_data']
-        ohlcv_summary = f"\nPrice movement over {len(ohlcv_list)} hours:"
-        for i, data in enumerate(ohlcv_list[:5]):  # Show first 5 hours
-            ohlcv_summary += f"\n  Hour {i+1}: Close {data['close']:.2f} KRW"
-        if len(ohlcv_list) > 5:
-            ohlcv_summary += f"\n  ... ({len(ohlcv_list) - 5} more hours)"
-
-    prompt = f"""You are an expert trading analyst reviewing a past trading decision. Provide a thoughtful reflection on what happened.
-
-### Original Trade Decision
-- Coin: {coin_name}
-- Decision: {decision.upper()}
-- Trade Price: {trade_price:.2f} KRW
-- Confidence Score: {confidence_score}%
-- Timestamp: {timestamp}
-- Reasoning: {reason}
-
-### What Actually Happened
-- Result: {result_type.upper()}
-- Profit/Loss: {profit_loss*100:.2f}%
-- Description: {result_description}
-{ohlcv_summary}
-
-### Your Task
-Reflect on this trade decision. Consider:
-1. **Decision Quality**: Was the reasoning sound? Did it align with good trading principles?
-2. **Outcome Analysis**: What factors led to this outcome? Were there signals that were correctly identified or missed?
-3. **Confidence Calibration**: Was the confidence score appropriate given the market conditions?
-4. **Key Lessons**: What can be learned from this trade for future decisions?
-
-Be specific, analytical, and constructive. Focus on actionable insights."""
-
-    try:
-        response = client.chat.completions.parse(
-            model="gpt-4o-2024-08-06",
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You are an expert cryptocurrency trading analyst. Provide thoughtful, analytical reflections on trading decisions. Be specific about what worked and what didn't, and extract actionable lessons."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-            response_format=ReflectionOutput
-        )
-
-        result = response.choices[0].message.parsed
-        return result.reflection
-
-    except Exception as e:
-        return f"Error generating reflection: {str(e)}"
+    from reflection_chain import generate_reflection_lcel
+    return generate_reflection_lcel(
+        trade_record=trade_record,
+        future_price_data=future_price_data,
+        result_type=result_type,
+        result_description=result_description,
+        profit_loss=profit_loss,
+    )

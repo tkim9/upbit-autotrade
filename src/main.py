@@ -1,3 +1,17 @@
+"""
+Trading entry point.
+
+Run modes
+─────────
+  python main.py                           # one shot, legacy OpenAI path
+  python main.py --loop --interval 1h      # continuous loop, legacy path
+  python main.py --agent                   # one shot, LangGraph agent
+  python main.py --agent --loop            # continuous loop, LangGraph agent
+
+The --agent flag routes execution through src/agent.py (LangGraph StateGraph).
+Without --agent the original ai_trading() function runs (direct OpenAI API).
+"""
+
 import os
 import sys
 import time
@@ -9,62 +23,72 @@ from datetime import datetime
 from pydantic import BaseModel
 from typing import Literal
 
-# Add project root to path for imports
+# ---------------------------------------------------------------------------
+# Path setup
+# ---------------------------------------------------------------------------
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, project_root)
 
-# Import from new locations
+# src/ itself must be on the path so agent.py / reflection_chain.py can import
+# from each other without a package prefix
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
 from functions.fg_index import get_fear_greed_index
 from functions.news import get_news_sentiment_summary
 from functions.chart_img import take_full_page_screenshot
 from functions.sql_db import insert_decision
 
-# ---------------------------------------------------------------------------
-# NEW (LangGraph): import the LangGraph-based agent
-#   Use run_agent(user_message, thread_id) for a conversational, tool-aware
-#   agent instead of the hand-written ai_trading() loop below.
-#
-# OLD approach: ai_trading() manually orchestrates data gathering, calls the
-#   OpenAI API once with a hand-crafted prompt, and executes the trade.
-#
-# NEW approach: run_agent() uses a LangGraph ReAct loop where the LLM decides
-#   which tools to call (news, fg_index, chart_img, sql_db, yt_transcript),
-#   iterates until done, and returns the final answer — with conversation
-#   memory across calls via MemorySaver.
-# ---------------------------------------------------------------------------
-from agent_langgraph import run_agent  # noqa: E402  (import after sys.path setup)
-
 load_dotenv()
 TRADE_ON = False
 
+
+# ---------------------------------------------------------------------------
+# Technical indicators helper (used by the legacy ai_trading() path)
+# ---------------------------------------------------------------------------
+
 def add_indicators(df):
-    # bollinger bands
+    """Add Bollinger Bands, RSI, MACD, SMA20, EMA12 to a pyupbit OHLCV DataFrame."""
     indicator_bb = ta.volatility.BollingerBands(df['close'], window=20, window_dev=2)
     df['bb_bbm'] = indicator_bb.bollinger_mavg()
     df['bb_bbhi'] = indicator_bb.bollinger_hband()
     df['bb_bbli'] = indicator_bb.bollinger_lband()
 
-    # RSI
     df['rsi'] = ta.momentum.RSIIndicator(df['close'], window=14).rsi()
 
-    # MACD
     df['macd'] = ta.trend.MACD(df['close']).macd()
     df['macd_signal'] = ta.trend.MACD(df['close']).macd_signal()
     df['macd_diff'] = ta.trend.MACD(df['close']).macd_diff()
 
-    # moving average of 20, 12
     df['sma20'] = ta.trend.SMAIndicator(df['close'], window=20).sma_indicator()
     df['ema12'] = ta.trend.EMAIndicator(df['close'], window=12).ema_indicator()
 
     return df
 
+
+# ---------------------------------------------------------------------------
+# Pydantic model for structured output (legacy path)
+# ---------------------------------------------------------------------------
+
 class TradingDecision(BaseModel):
-    """Structured output for trading decision"""
+    """Structured output for trading decision — used by the legacy ai_trading() path."""
     reason: str
     decision: Literal["buy", "sell", "hold"]
     confidence_score: int  # 0 if hold, 0-100 if buy or sell
 
+
+# ---------------------------------------------------------------------------
+# Legacy trading function — direct OpenAI API calls (no LangChain)
+# ---------------------------------------------------------------------------
+
 def ai_trading():
+    """
+    Original trading function using the OpenAI SDK directly.
+
+    Kept intact so existing deployments continue to work without --agent.
+    For the modernised LangGraph version see src/agent.py and use --agent.
+    """
     # Get project root for file paths
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
@@ -120,7 +144,6 @@ def ai_trading():
     print("Capturing chart image...")
     chart_url = f"https://upbit.com/full_chart?code=CRIX.UPBIT.KRW-{coin}"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    # Ensure charts directory exists (in project root)
     charts_dir = os.path.join(project_root, "charts")
     os.makedirs(charts_dir, exist_ok=True)
     chart_image_path = os.path.join(charts_dir, f"upbit_chart_{coin}_{timestamp}.png")
@@ -131,7 +154,6 @@ def ai_trading():
         )
         print(f"Chart image captured: {chart_image_path}")
 
-        # Encode image to base64
         with open(chart_image_path, "rb") as image_file:
             chart_image_base64 = base64.b64encode(image_file.read()).decode('utf-8')
     except Exception as e:
@@ -143,7 +165,6 @@ def ai_trading():
 
     client = OpenAI()
 
-    # Build user content with text and optional image
     user_content = [
         {
             "type": "text",
@@ -162,7 +183,6 @@ def ai_trading():
         }
     ]
 
-    # Add image if available
     if chart_image_base64:
         user_content.append({
             "type": "image_url",
@@ -172,7 +192,7 @@ def ai_trading():
         })
 
     response = client.chat.completions.parse(
-        model="gpt-4o-2024-08-06",  # Using gpt-4o-2024-08-06 which supports structured outputs
+        model="gpt-4o-2024-08-06",
         messages=[
             {
                 "role": "system",
@@ -233,10 +253,8 @@ def ai_trading():
     print(f'Current cash: {current_cash}')
     print(f'Current ADA: {current_ada}')
 
-    # Get current price and average buy price
     current_price = pyupbit.get_current_price(f"KRW-{coin}")
 
-    # Get average buy price from balance data
     coin_avg_buy_price = None
     for balance in filtered_balances:
         if balance["currency"] == coin:
@@ -245,24 +263,21 @@ def ai_trading():
                 coin_avg_buy_price = float(avg_buy_price)
             break
 
-    # Track trade amount for logging
     trade_amount = None
 
     if TRADE_ON:
-        # Convert confidence_score to decimal (0-100 -> 0.0-1.0)
         confidence_decimal = result.confidence_score / 100.0
 
         if result.decision == "buy":
             print("Executing BUY order...")
             my_krw = current_cash
-            # Apply confidence_score to the trade volume
             trade_amount_krw = my_krw * confidence_decimal * (1 - trading_fee)
             if trade_amount_krw > 5000:
                 try:
                     order_result = upbit.buy_market_order("KRW-ADA", trade_amount_krw)
                     print(f"Buy order result: {order_result}")
                     print(f"Traded {confidence_decimal * 100:.1f}% of available cash ({trade_amount_krw:.0f} KRW)")
-                    trade_amount = trade_amount_krw  # Store KRW amount for buy
+                    trade_amount = trade_amount_krw
                 except Exception as e:
                     print(f"Buy order failed: {e}")
             else:
@@ -271,7 +286,6 @@ def ai_trading():
         elif result.decision == "sell":
             print("Executing SELL order...")
             my_ada = current_ada
-            # Apply confidence_score to the trade volume
             ada_to_sell = my_ada * confidence_decimal
             current_price = pyupbit.get_orderbook(ticker="KRW-ADA")["orderbook_units"][0]["ask_price"]
 
@@ -280,20 +294,18 @@ def ai_trading():
                     order_result = upbit.sell_market_order("KRW-ADA", ada_to_sell)
                     print(f"Sell order result: {order_result}")
                     print(f"Traded {confidence_decimal * 100:.1f}% of available ADA ({ada_to_sell:.6f} ADA)")
-                    trade_amount = ada_to_sell  # Store coin amount for sell
+                    trade_amount = ada_to_sell
                 except Exception as e:
                     print(f"Sell order failed: {e}")
             else:
                 print("Not enough ADA after applying confidence score or order value too small (minimum 5000 KRW)")
         else:
             print("HOLDING - No action taken")
-            trade_amount = 0  # Set trade_amount to 0 for hold decisions
+            trade_amount = 0
 
-    # Get final balances after trade execution
     final_cash = upbit.get_balance("KRW")
     final_ada = upbit.get_balance(coin)
 
-    # Get updated average buy price after trade
     all_balances_after = upbit.get_balances()
     coin_avg_buy_price_after = None
     for balance in all_balances_after:
@@ -303,10 +315,8 @@ def ai_trading():
                 coin_avg_buy_price_after = float(avg_buy_price)
             break
 
-    # Get current price for final logging
     final_price = pyupbit.get_current_price(f"KRW-{coin}")
 
-    # Log the trading decision to database (after trade execution)
     try:
         record_id = insert_decision(
             decision=result.decision,
@@ -324,49 +334,108 @@ def ai_trading():
     except Exception as e:
         print(f"Warning: Failed to log trading decision to database: {e}")
 
+
+# ---------------------------------------------------------------------------
+# LangGraph agent path — imported lazily so the module loads fast without --agent
+# ---------------------------------------------------------------------------
+
+def ai_trading_agent():
+    """
+    Run one trading cycle through the LangGraph StateGraph agent (src/agent.py).
+
+    Key differences from ai_trading():
+    • Uses ChatOpenAI + .with_structured_output() instead of raw client.chat.completions.parse()
+    • Each data-gathering step is a named LangGraph node (traceable, replayable)
+    • All data-fetching functions are exposed as @tool objects for ReAct use
+    • InMemorySaver checkpointer records the full state after every node
+    """
+    from agent import run_trading_agent
+    result = run_trading_agent(coin="ADA", trade_on=TRADE_ON)
+    print(
+        f"\n[main --agent] Finished — "
+        f"decision={result['decision']}, "
+        f"confidence={result['confidence_score']}, "
+        f"record_id={result.get('record_id')}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI argument parsing
+# ---------------------------------------------------------------------------
+
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Run AI trading once or continuously at a fixed interval."
+        description="Run AI trading once or continuously at a fixed interval.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python main.py                           single run, legacy OpenAI path
+  python main.py --loop --interval 1h      continuous loop, legacy path
+  python main.py --agent                   single run, LangGraph agent
+  python main.py --agent --loop            continuous loop, LangGraph agent
+""",
     )
     parser.add_argument(
         "--loop",
         action="store_true",
-        help="Run continuously in a while loop."
+        help="Run continuously in a while loop.",
     )
     parser.add_argument(
         "--interval",
         choices=["15m", "30m", "1h", "4h"],
         default="1h",
-        help="Loop interval for continuous mode (default: 1h)."
+        help="Loop interval for continuous mode (default: 1h).",
+    )
+    parser.add_argument(
+        "--agent",
+        action="store_true",
+        help=(
+            "Use the LangGraph-based trading agent (src/agent.py) instead of "
+            "the legacy direct-OpenAI path. "
+            "Requires langchain, langchain-openai, and langgraph to be installed."
+        ),
     )
     return parser.parse_args()
 
-def interval_to_seconds(interval):
-    interval_map = {
-        "15m": 15 * 60,
-        "30m": 30 * 60,
-        "1h": 60 * 60,
-        "4h": 4 * 60 * 60,
-    }
-    return interval_map[interval]
 
-def run_trading(loop=False, interval="1h"):
+def interval_to_seconds(interval):
+    return {"15m": 15 * 60, "30m": 30 * 60, "1h": 60 * 60, "4h": 4 * 60 * 60}[interval]
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def run_trading(loop: bool = False, interval: str = "1h", use_agent: bool = False):
+    """
+    Dispatch to either the legacy or LangGraph trading function.
+
+    Args:
+        loop:       Run indefinitely at `interval` cadence if True.
+        interval:   Sleep duration between runs in loop mode.
+        use_agent:  Route to ai_trading_agent() (LangGraph) if True,
+                    otherwise ai_trading() (legacy OpenAI).
+    """
+    trade_fn = ai_trading_agent if use_agent else ai_trading
+    mode_label = "LangGraph agent" if use_agent else "legacy OpenAI"
+
     if not loop:
-        ai_trading()
+        trade_fn()
         return
 
     wait_seconds = interval_to_seconds(interval)
-    print(f"Continuous mode enabled. Interval: {interval}")
+    print(f"Continuous mode enabled — {mode_label}, interval: {interval}")
     try:
         while True:
             start_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            print(f"\n[{start_time}] Starting ai_trading()")
-            ai_trading()
+            print(f"\n[{start_time}] Starting {mode_label} run...")
+            trade_fn()
             print(f"Sleeping for {interval}...")
             time.sleep(wait_seconds)
     except KeyboardInterrupt:
         print("\nContinuous mode stopped by user.")
 
+
 if __name__ == "__main__":
     args = parse_args()
-    run_trading(loop=args.loop, interval=args.interval)
+    run_trading(loop=args.loop, interval=args.interval, use_agent=args.agent)
