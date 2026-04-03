@@ -11,3 +11,7 @@ pytest>=7.0.0
 pytest-mock>=3.10.0
 streamlit
 plotly
+# LangChain / LangGraph
+langchain
+langchain-openai
+langgraph

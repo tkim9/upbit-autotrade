@@ -19,6 +19,21 @@ from functions.news import get_news_sentiment_summary
 from functions.chart_img import take_full_page_screenshot
 from functions.sql_db import insert_decision
 
+# ---------------------------------------------------------------------------
+# NEW (LangGraph): import the LangGraph-based agent
+#   Use run_agent(user_message, thread_id) for a conversational, tool-aware
+#   agent instead of the hand-written ai_trading() loop below.
+#
+# OLD approach: ai_trading() manually orchestrates data gathering, calls the
+#   OpenAI API once with a hand-crafted prompt, and executes the trade.
+#
+# NEW approach: run_agent() uses a LangGraph ReAct loop where the LLM decides
+#   which tools to call (news, fg_index, chart_img, sql_db, yt_transcript),
+#   iterates until done, and returns the final answer — with conversation
+#   memory across calls via MemorySaver.
+# ---------------------------------------------------------------------------
+from agent_langgraph import run_agent  # noqa: E402  (import after sys.path setup)
+
 load_dotenv()
 TRADE_ON = False
 
@@ -172,6 +187,7 @@ def ai_trading():
             - Daily data: includes ohlcv, bollinger bands, rsi, macd, macd_signal, macd_diff, sma20, ema12
             - Hourly data: includes ohlcv, bollinger bands, rsi, macd, macd_signal, macd_diff, sma20, ema12
             - Fear and Greed Index data: includes value, value_classification, timestamp, time_until_update
+                * Fear and Greed Index data is just for reference for current market condition, and is not the primary decision maker
             - Chart image: visual representation of the price chart with technical indicators (Bollinger Bands) and 1-hour timeframe
 
             === ANALYSIS INSTRUCTIONS ===
